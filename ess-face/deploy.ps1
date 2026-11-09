@@ -604,7 +604,7 @@ function Initialize-MediaStorage {
 # Only SHA-256 hashes are written; DB passwords are never stored in these files.
 # ===========================================================
 function Get-TextSha256 {
-    param([Parameter(Mandatory=$true)][string]$Text)
+    param([Parameter(Mandatory=$true)][AllowEmptyString()][string]$Text)
 
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -2532,8 +2532,24 @@ EMAIL_FROM="$envEmailFrom"
 MEDIA_STORAGE_PATH="$envMediaStoragePath"
 "@
         $envEncoding = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::WriteAllText((Join-Path $repoDir ".env"), $envContent + [Environment]::NewLine, $envEncoding)
+        $backendEnvPath = Join-Path $repoDir ".env"
+        [System.IO.File]::WriteAllText($backendEnvPath, $envContent + [Environment]::NewLine, $envEncoding)
         Write-FileLog -Path $installLog -Text ".env generated with SECRET_KEY ($($generatedKey.Length) chars)"
+
+        # Verify the values Python will read before registering or starting the service.
+        # Only hashes cross the process boundary; passwords are never passed as arguments or logged.
+        $verifyEnvCode = "import hashlib,sys; from dotenv import dotenv_values; v=dotenv_values(sys.argv[1],encoding='utf-8',interpolate=False); print(hashlib.sha256(v['DB_PASSWORD'].encode('utf-8')).hexdigest()); print(hashlib.sha256(v['SMTP_PASS'].encode('utf-8')).hexdigest())"
+        $actualSecretHashes = @(& $pythonExe -c $verifyEnvCode $backendEnvPath 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $actualSecretHashes.Count -ne 2) {
+            throw "Could not verify DB_PASSWORD and SMTP_PASS in the generated backend .env."
+        }
+        if ($actualSecretHashes[0] -ne (Get-TextSha256 -Text ([string]$Secrets.db.password))) {
+            throw "DB_PASSWORD changed while generating the backend .env; service startup cancelled."
+        }
+        if ($actualSecretHashes[1] -ne (Get-TextSha256 -Text ([string]$Secrets.smtp.pass))) {
+            throw "SMTP_PASS changed while generating the backend .env; service startup cancelled."
+        }
+        Write-FileLog -Path $installLog -Text "Backend .env DB and SMTP passwords match deployment secrets"
 
         # --- 5. Verify dependencies and app import before creating service ---
         Write-Host "    Verifying backend dependencies..." -ForegroundColor Gray
