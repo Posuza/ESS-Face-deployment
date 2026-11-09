@@ -2538,7 +2538,7 @@ MEDIA_STORAGE_PATH="$envMediaStoragePath"
 
         # Verify the values Python will read before registering or starting the service.
         # Only hashes cross the process boundary; passwords are never passed as arguments or logged.
-        $verifyEnvCode = "import hashlib,sys; from dotenv import dotenv_values; v=dotenv_values(sys.argv[1],encoding='utf-8',interpolate=False); print(hashlib.sha256(v['DB_PASSWORD'].encode('utf-8')).hexdigest()); print(hashlib.sha256(v['SMTP_PASS'].encode('utf-8')).hexdigest())"
+        $verifyEnvCode = "import hashlib,sys; from dotenv import dotenv_values; v=dotenv_values(sys.argv[1],encoding='utf-8'); print(hashlib.sha256(v['DB_PASSWORD'].encode('utf-8')).hexdigest()); print(hashlib.sha256(v['SMTP_PASS'].encode('utf-8')).hexdigest())"
         $actualSecretHashes = @(& $pythonExe -c $verifyEnvCode $backendEnvPath 2>$null)
         if ($LASTEXITCODE -ne 0 -or $actualSecretHashes.Count -ne 2) {
             throw "Could not verify DB_PASSWORD and SMTP_PASS in the generated backend .env."
