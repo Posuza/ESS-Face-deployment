@@ -6,13 +6,13 @@
     "BackendBranch":  "main",
     "SdkRepo":  "https://github.com/Posuza/EssAuth.git",
     "SdkBranch":  "release-v1",
-    "FrontendPort":  3111,
-    "BackendPort":  8111,
+    "FrontendPort":  3211,
+    "BackendPort":  8211,
     "SdkPort":  7111,
     "CaddyPort":  9091,
     "CaddyAdminPort":  2021,
     "ApiPrefix":  "/api/v1",
-    "FrontendPublicUrl":  "https://ess-faceregister.esscentor.com",
+    "FrontendPublicUrl": "http://183.90.173.206:9091",
     "MediaStoragePath":  "D:\\ESS\\storage\\face-images",
     "InstallRoot":  "C:\\ESS\\Ess_Face"
 }
