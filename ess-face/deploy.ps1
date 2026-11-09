@@ -657,6 +657,11 @@ function Get-BackendDeploymentFingerprint {
         dbName            = "$($Secrets.db.name)"
         dbUser            = "$($Secrets.db.user)"
         dbPassword        = "$($Secrets.db.password)"
+        smtpHost          = "$($Secrets.smtp.host)"
+        smtpPort          = [int]$Secrets.smtp.port
+        smtpUser          = "$($Secrets.smtp.user)"
+        smtpPassword      = "$($Secrets.smtp.pass)"
+        smtpFrom          = "$($Secrets.smtp.from)"
     } | ConvertTo-Json -Compress
 
     return (Get-TextSha256 -Text $payload)
@@ -1143,6 +1148,19 @@ function Protect-SecretsFile {
     }
 }
 
+function Read-DeploymentSecrets {
+    $encoding = [System.Text.UTF8Encoding]::new($false, $true)
+    $content = $encoding.GetString([System.IO.File]::ReadAllBytes($SecretsPath))
+    return $content.TrimStart([char]0xFEFF) | ConvertFrom-Json
+}
+
+function Save-DeploymentSecrets {
+    param($Secrets)
+    $json = $Secrets | ConvertTo-Json -Depth 4
+    $encoding = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($SecretsPath, $json + [Environment]::NewLine, $encoding)
+}
+
 function Get-SecretsDefaults {
     <#
     .SYNOPSIS
@@ -1184,22 +1202,25 @@ function Invoke-SecretsPrompt {
 
     function Read-WithDefault {
         param([string]$Default, [string]$Prompt, [switch]$Mask)
-        $fullPrompt = "$Prompt [$Default]: "
         if ($Mask) {
-            $raw = Read-Host -Prompt $fullPrompt -AsSecureString
+            $hint = if ([string]::IsNullOrEmpty($Default)) { "empty" } else { "saved" }
+            $raw = Read-Host -Prompt "$Prompt [$hint; Enter keeps saved value]" -AsSecureString
             if ($null -eq $raw -or $raw.Length -eq 0) { return $Default }
             $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($raw)
-            $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-            return $plain
+            try {
+                return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+            } finally {
+                [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+            }
         }
+        $fullPrompt = "$Prompt [$Default]: "
         $input = Read-Host -Prompt $fullPrompt
         if ([string]::IsNullOrWhiteSpace($input)) { return $Default }
         return $input
     }
 
     Write-Host ""
-    Write-Host " Enter your credentials. Press Enter to keep the value in [brackets]." -ForegroundColor Cyan
+    Write-Host " Enter your credentials. Press Enter to keep saved values." -ForegroundColor Cyan
     Write-Host " You can paste with Ctrl+V (right-click paste also works)." -ForegroundColor Cyan
     Write-Host ""
 
@@ -1207,7 +1228,7 @@ function Invoke-SecretsPrompt {
     Write-Host " [Database]" -ForegroundColor Magenta
     $Secrets.db.host = Read-WithDefault -Default $Secrets.db.host -Prompt "  DB host"
     $val = Read-WithDefault -Default $Secrets.db.port -Prompt "  DB port"
-    $Secrets.db.port = [int]$val
+    $Secrets.db.port = $val
     $Secrets.db.name = Read-WithDefault -Default $Secrets.db.name -Prompt "  DB name"
     $Secrets.db.user = Read-WithDefault -Default $Secrets.db.user -Prompt "  DB user"
     $Secrets.db.password = Read-WithDefault -Default $Secrets.db.password -Prompt "  DB password" -Mask
@@ -1222,19 +1243,67 @@ function Invoke-SecretsPrompt {
     Write-Host " [SMTP]" -ForegroundColor Magenta
     $Secrets.smtp.host = Read-WithDefault -Default $Secrets.smtp.host -Prompt "  SMTP host"
     $smtpPort = Read-WithDefault -Default $Secrets.smtp.port -Prompt "  SMTP port"
-    $Secrets.smtp.port = [int]$smtpPort
+    $Secrets.smtp.port = $smtpPort
     $Secrets.smtp.user = Read-WithDefault -Default $Secrets.smtp.user -Prompt "  SMTP email"
     $Secrets.smtp.pass = Read-WithDefault -Default $Secrets.smtp.pass -Prompt "  SMTP app password" -Mask
     $Secrets.smtp.from = Read-WithDefault -Default $Secrets.smtp.from -Prompt "  From email"
 
+    $issues = @(Get-DeploymentSecretsIssues -Secrets $Secrets)
+    if ($issues.Count -gt 0) {
+        foreach ($issue in $issues) { Write-Warn $issue }
+        return $null
+    }
+    $Secrets.db.port = [int]$Secrets.db.port
+    $Secrets.smtp.port = [int]$Secrets.smtp.port
+
     # Save back to JSON
-    $json = $Secrets | ConvertTo-Json -Depth 4
-    Set-Content -Path $SecretsPath -Value $json -Force
+    Save-DeploymentSecrets -Secrets $Secrets
     Write-Host ""
     Write-Success "Credentials saved to $SecretsPath"
     Write-Host ""
 
     return $Secrets
+}
+
+function Get-DeploymentSecretsIssues {
+    param($Secrets)
+
+    $issues = @()
+    $placeholderPattern = 'REPLACE_WITH_|YOUR_|CHANGE_THIS|PLACEHOLDER'
+    if (-not $Secrets -or -not $Secrets.db -or -not $Secrets.smtp) {
+        return @("Missing db or smtp section in deploy.secrets.json")
+    }
+
+    foreach ($field in @('host', 'name', 'user')) {
+        $value = "$($Secrets.db.$field)"
+        if ([string]::IsNullOrWhiteSpace($value) -or $value -match $placeholderPattern) {
+            $issues += "db.$field is missing or is a placeholder"
+        } elseif ($value -ne $value.Trim()) {
+            $issues += "db.$field has leading or trailing whitespace (check pasted value)"
+        }
+    }
+    foreach ($field in @('host', 'user', 'from')) {
+        $value = "$($Secrets.smtp.$field)"
+        if ([string]::IsNullOrWhiteSpace($value) -or $value -match $placeholderPattern) {
+            $issues += "smtp.$field is missing or is a placeholder"
+        } elseif ($value -ne $value.Trim()) {
+            $issues += "smtp.$field has leading or trailing whitespace (check pasted value)"
+        }
+    }
+    foreach ($field in @('db', 'smtp')) {
+        $port = 0
+        if (-not [int]::TryParse("$($Secrets.$field.port)", [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+            $issues += "$field.port must be a number from 1 to 65535"
+        }
+    }
+    foreach ($field in @('user', 'from')) {
+        $value = "$($Secrets.smtp.$field)"
+        if (-not [string]::IsNullOrWhiteSpace($value) -and $value -notmatch $placeholderPattern -and
+            $value -notmatch '^[^\s@]+@[^\s@]+\.[^\s@]+$') {
+            $issues += "smtp.$field must be an email address"
+        }
+    }
+    return $issues
 }
 
 function Get-SecretsOrInitialize {
@@ -1247,8 +1316,9 @@ function Get-SecretsOrInitialize {
 
     $s = $null
     if (Test-Path $SecretsPath) {
+        Protect-SecretsFile
         try {
-            $s = Get-Content $SecretsPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            $s = Read-DeploymentSecrets
         } catch {
             Write-Warn "Could not read $SecretsPath - will recreate."
             Write-Log "Failed to read $SecretsPath : $_" -Level "WARN"
@@ -1264,9 +1334,7 @@ function Get-SecretsOrInitialize {
         if ($s.db.host     -match $placeholderPattern) { $placeholders += '  db.host (e.g. "localhost" or your MySQL server address)' }
         if ($s.db.user     -match $placeholderPattern) { $placeholders += '  db.user (e.g. "root")' }
         if ($s.db.name     -match $placeholderPattern) { $placeholders += '  db.name (e.g. "ess_face")' }
-        if ($s.db.password -match $placeholderPattern) { $placeholders += '  db.password (your MySQL password)' }
         if ($s.smtp.user -match $placeholderPattern) { $placeholders += '  smtp.user (your SMTP login email)' }
-        if ($s.smtp.pass -match $placeholderPattern) { $placeholders += '  smtp.pass (your SMTP app password)' }
         if ($s.smtp.from -match $placeholderPattern) { $placeholders += '  smtp.from (the sender email address)' }
 
         if ($placeholders.Count -gt 0) {
@@ -1295,10 +1363,12 @@ function Get-SecretsOrInitialize {
                     # Reload the file after user edit
                     try {
                         Write-Host "    Reloading $SecretsPath ..." -ForegroundColor Gray
-                        $s = Get-Content $SecretsPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                        $s = Read-DeploymentSecrets
                         Write-Log "Secrets reloaded from $SecretsPath"
                         Write-Host ""
-                        return $s
+                        $issues = @(Get-DeploymentSecretsIssues -Secrets $s)
+                        if ($issues.Count -eq 0) { return $s }
+                        foreach ($issue in $issues) { Write-Warn $issue }
                     } catch {
                         Write-Warn "Could not read $SecretsPath after edit: $_"
                         Write-Log "Failed to reload ${SecretsPath}: $_" -Level "WARN"
@@ -1312,7 +1382,12 @@ function Get-SecretsOrInitialize {
             return $null
         }
 
-        # All values are real - happy path
+        $issues = @(Get-DeploymentSecretsIssues -Secrets $s)
+        if ($issues.Count -gt 0) {
+            foreach ($issue in $issues) { Write-Warn $issue }
+            return $null
+        }
+
         Write-Log "Secrets loaded from $SecretsPath"
         return $s
     }
@@ -1323,8 +1398,7 @@ function Get-SecretsOrInitialize {
     Write-Host " Creating a template file for you to edit..." -ForegroundColor Gray
 
     $s = Get-SecretsDefaults
-    $json = $s | ConvertTo-Json -Depth 4
-    Set-Content -Path $SecretsPath -Value $json -Force
+    Save-DeploymentSecrets -Secrets $s
     Protect-SecretsFile
 
     Write-Host ""
@@ -1342,10 +1416,12 @@ function Get-SecretsOrInitialize {
         if (Confirm-Step "Have you updated deploy.secrets.json?" -DefaultYes:$false) {
             try {
                 Write-Host "    Reloading $SecretsPath ..." -ForegroundColor Gray
-                $s = Get-Content $SecretsPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                $s = Read-DeploymentSecrets
                 Write-Log "Secrets reloaded from $SecretsPath"
                 Write-Host ""
-                return $s
+                $issues = @(Get-DeploymentSecretsIssues -Secrets $s)
+                if ($issues.Count -eq 0) { return $s }
+                foreach ($issue in $issues) { Write-Warn $issue }
             } catch {
                 Write-Warn "Could not read $SecretsPath after edit: $_"
                 Write-Log "Failed to reload ${SecretsPath}: $_" -Level "WARN"
@@ -1450,6 +1526,13 @@ function Confirm-DeploymentCredentials {
         -not [string]::IsNullOrWhiteSpace("$($Secrets.db.name)") -and
         -not [string]::IsNullOrWhiteSpace("$($Secrets.db.user)")
     )
+    $smtpConfigured = (
+        $Secrets -and $Secrets.smtp -and
+        -not [string]::IsNullOrWhiteSpace("$($Secrets.smtp.host)") -and
+        -not [string]::IsNullOrWhiteSpace("$($Secrets.smtp.user)") -and
+        -not [string]::IsNullOrWhiteSpace("$($Secrets.smtp.pass)") -and
+        -not [string]::IsNullOrWhiteSpace("$($Secrets.smtp.from)")
+    )
 
 
     $backendEnv = Join-Path (Join-Path (Join-Path $Config.InstallRoot "backend") "repo") ".env"
@@ -1474,6 +1557,8 @@ function Confirm-DeploymentCredentials {
     Write-Host "============================================" -ForegroundColor Cyan
     Write-Host (" DB configuration   : " + $(if ($dbConfigured) { "configured" } else { "incomplete" })) `
         -ForegroundColor $(if ($dbConfigured) { "Green" } else { "Yellow" })
+    Write-Host (" SMTP configuration : " + $(if ($smtpConfigured) { "configured" } else { "incomplete" })) `
+        -ForegroundColor $(if ($smtpConfigured) { "Green" } else { "Yellow" })
     Write-Host " SECRET_KEY         : $secretKeyStatus" -ForegroundColor Green
     Write-Host ""
     Write-Host " Source: $SecretsPath" -ForegroundColor Gray
@@ -2446,7 +2531,8 @@ EMAIL_FROM="$envEmailFrom"
 
 MEDIA_STORAGE_PATH="$envMediaStoragePath"
 "@
-        Set-Content -Path (Join-Path $repoDir ".env") -Value $envContent -Force -Encoding UTF8
+        $envEncoding = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText((Join-Path $repoDir ".env"), $envContent + [Environment]::NewLine, $envEncoding)
         Write-FileLog -Path $installLog -Text ".env generated with SECRET_KEY ($($generatedKey.Length) chars)"
 
         # --- 5. Verify dependencies and app import before creating service ---
@@ -2677,16 +2763,25 @@ function Set-SdkDeploymentOrigin {
         throw "FrontendPublicUrl must be an HTTP(S) origin without a path: $origin"
     }
 
+    $origin = $uri.GetLeftPart([System.UriPartial]::Authority)
+    $generatorPath = Join-Path $RepoDir "scripts\generate-origin.mjs"
+    if (Test-Path $generatorPath) {
+        $envPath = Join-Path $RepoDir ".env"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($envPath, "ESS_ORIGIN=$origin`n", $utf8NoBom)
+        Write-Log "SDK build origin written to .env: $origin"
+        return
+    }
+
+    # Older SDK commits predate .env builds; keep rollback to those commits working.
     $configPath = Join-Path $RepoDir "src\internal\core\config.ts"
     if (-not (Test-Path $configPath)) { throw "SDK origin config was not found: $configPath" }
-
     $content = Get-Content -Path $configPath -Raw
     $pattern = 'const ESS_ORIGIN = "https?://[^"/]+";'
     if ($content -notmatch $pattern) { throw "Could not locate ESS_ORIGIN in $configPath" }
-
-    $replacement = 'const ESS_ORIGIN = "' + $uri.GetLeftPart([System.UriPartial]::Authority) + '";'
+    $replacement = 'const ESS_ORIGIN = "' + $origin + '";'
     Set-Content -Path $configPath -Value ([regex]::Replace($content, $pattern, $replacement, 1)) -Encoding UTF8 -Force
-    Write-Log "SDK deployment origin set to $($uri.GetLeftPart([System.UriPartial]::Authority))"
+    Write-Log "SDK legacy origin set to $origin"
 }
 
 function Install-Sdk {
@@ -2766,6 +2861,9 @@ function Install-Sdk {
         $candidate = Get-GitHead -RepoDir $repoDir
         if ([string]::IsNullOrWhiteSpace($candidate)) { throw "Could not determine SDK Git HEAD." }
 
+        if (-not (Test-Path (Join-Path $repoDir "scripts\generate-origin.mjs"))) {
+            throw "SDK branch '$($Config.SdkBranch)' does not support ESS_ORIGIN from .env. Update that branch before deploying."
+        }
         Set-SdkDeploymentOrigin -Config $Config -RepoDir $repoDir
 
         Push-Location $repoDir

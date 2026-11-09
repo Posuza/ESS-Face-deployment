@@ -33,7 +33,7 @@ Created automatically on first run. Edit it to change:
 | `CaddyPort` | `9110` | Port the reverse proxy listens on | ✅ Change if needed |
 | `CaddyAdminPort` | `2110` | Caddy admin API port | ✅ Change if needed |
 | `ApiPrefix` | `/api/v1` | API path prefix | ✅ Any prefix starting with `/` (e.g. `/api`, `/v2`) |
-| `FrontendPublicUrl` | `null` | Public URL for the deployed frontend. Blank/null uses `http://localhost:<CaddyPort>` | ✅ Set your LAN/DNS URL if users open the app from another computer |
+| `FrontendPublicUrl` | `https://ess-faceregister.esscentor.com` | Public URL for the deployed frontend. Production uses this URL; blank/null falls back to `http://localhost:<CaddyPort>` | ✅ Set your LAN/DNS URL if users open the app from another computer |
 | `MediaStoragePath` | `null` | Persistent backend face image folder. Blank/null uses `<drive>:\ESS\storage\face-images` | ✅ Set an absolute path, or a path relative to `<drive>:\ESS`. It must point directly to the folder that contains face JPEG files |
 | `InstallRoot` | *(set at startup)* | Derived from the selected drive and environment | ✅ `<drive>:\ESS\Ess_Face` for production, `<drive>:\ESS\Ess_Face_dev` for development |
 
@@ -44,6 +44,14 @@ their configured ports are different.
 Ready-to-use profiles are provided in `deploy.production.config.json` and
 `deploy.development.config.json`. Copy the required profile over
 `deploy.config.json` before running the deployment script.
+
+The production application is available at
+[`https://ess-faceregister.esscentor.com/`](https://ess-faceregister.esscentor.com/).
+Keep `FrontendPublicUrl` configured without the trailing slash because it is
+used as an origin when generating backend and SDK settings.
+If users open Caddy by server IP instead, set `FrontendPublicUrl` to
+`http://YOUR_SERVER_IP:9091`, replacing the placeholder with an IP reachable
+from their browsers. The deployment reads this value from `deploy.config.json`.
 
 ### `deploy.secrets.json` — credentials (DB and SMTP)
 
@@ -120,7 +128,7 @@ The script will:
 3. Install each component:
    - **Frontend** — clones repo, `npm install`, builds, registers as a Windows service
    - **Backend** — clones repo, cleans stale untracked files, creates venv, `pip install`, generates `.env`, creates persistent image storage, and registers the API service
-   - **EssAuth SDK** — clones or updates the SDK repo, injects `FrontendPublicUrl` as its ESS origin, builds `cdn/v1/index.js`, and registers a static-file service
+   - **EssAuth SDK** — clones or updates the SDK repo, writes `ESS_ORIGIN` in its `.env` from `FrontendPublicUrl`, builds `cdn/v1/index.js`, and registers a static-file service
    - **Caddy** — downloads Caddy, creates `Caddyfile`, registers as service
 
 Backend face profile images are stored outside the cloned backend repo and outside `Ess_Face`, so they survive reinstalling or deleting app service folders. By default the folders are:
