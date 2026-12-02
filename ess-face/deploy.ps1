@@ -2657,6 +2657,22 @@ except Exception as error:
 
         # --- 6. Create service runner ---
         $runnerScript = Join-Path $appDir "backend-run.ps1"
+        $settingsCheckScript = Join-Path $appDir "backend-settings-check.py"
+        $settingsCheckContent = @'
+from dotenv import dotenv_values
+from app.core.shared.config import settings
+
+values = dotenv_values(".env", encoding="utf-8")
+keys = (
+    "DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME",
+    "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS",
+    "EMAIL_FROM", "SECRET_KEY", "FRONTEND_URL",
+)
+bad = [key for key in keys if str(getattr(settings, key)) != values.get(key)]
+print("BACKEND_SETTINGS_OK" if not bad else "BACKEND_SETTINGS_MISMATCH:" + ",".join(bad))
+raise SystemExit(0 if not bad else 1)
+'@
+        Set-Content -Path $settingsCheckScript -Value $settingsCheckContent -Force -Encoding UTF8
         $runnerContent = @'
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
@@ -2697,8 +2713,8 @@ try {
 "    Stdout log: $stdoutLog" | Out-File -FilePath $serviceLog -Append
 "    Stderr log: $stderrLog" | Out-File -FilePath $serviceLog -Append
 
-$settingsCheckCode = 'from dotenv import dotenv_values; from app.core.shared.config import settings; v=dotenv_values(".env",encoding="utf-8"); keys=("DB_HOST","DB_PORT","DB_USER","DB_PASSWORD","DB_NAME","SMTP_HOST","SMTP_PORT","SMTP_USER","SMTP_PASS","EMAIL_FROM","SECRET_KEY","FRONTEND_URL"); bad=[k for k in keys if str(getattr(settings,k)) != v[k]]; print("BACKEND_SETTINGS_OK" if not bad else "BACKEND_SETTINGS_MISMATCH:" + ",".join(bad)); raise SystemExit(0 if not bad else 1)'
-$settingsCheck = & $pythonExe -c $settingsCheckCode 2>&1
+$settingsCheckScript = Join-Path $backendDir "backend-settings-check.py"
+$settingsCheck = & $pythonExe $settingsCheckScript 2>&1
 "    Settings check: $($settingsCheck -join ' | ')" | Out-File -FilePath $serviceLog -Append
 if ($LASTEXITCODE -ne 0 -or ($settingsCheck -join ' | ') -notmatch "BACKEND_SETTINGS_OK") {
     "FATAL: backend service credential settings differ from .env" | Out-File -FilePath $serviceLog -Append
