@@ -646,6 +646,7 @@ function Get-BackendDeploymentFingerprint {
     param($Config, $Secrets)
 
     $payload = [ordered]@{
+        credentialVerificationRevision = 1
         repo              = "$($Config.BackendRepo)"
         branch            = "$($Config.BackendBranch)"
         backendPort       = [int]$Config.BackendPort
@@ -660,7 +661,7 @@ function Get-BackendDeploymentFingerprint {
         smtpHost          = "$($Secrets.smtp.host)"
         smtpPort          = [int]$Secrets.smtp.port
         smtpUser          = "$($Secrets.smtp.user)"
-        smtpPassword      = "$($Secrets.smtp.pass)"
+        smtpPassword      = "$(Get-SmtpPasswordForDeployment -Secrets $Secrets)"
         smtpFrom          = "$($Secrets.smtp.from)"
     } | ConvertTo-Json -Compress
 
@@ -1161,6 +1162,17 @@ function Save-DeploymentSecrets {
     [System.IO.File]::WriteAllText($SecretsPath, $json + [Environment]::NewLine, $encoding)
 }
 
+function Get-SmtpPasswordForDeployment {
+    param($Secrets)
+    $password = [string]$Secrets.smtp.pass
+    if ("$($Secrets.smtp.host)".Trim() -ieq "smtp.gmail.com") {
+        # Gmail displays app passwords in groups. Copies can contain ordinary
+        # or no-break spaces; neither is part of the 16-character password.
+        return [regex]::Replace($password, '\s', '')
+    }
+    return $password
+}
+
 function Get-SecretsDefaults {
     <#
     .SYNOPSIS
@@ -1303,6 +1315,12 @@ function Get-DeploymentSecretsIssues {
             $issues += "smtp.$field must be an email address"
         }
     }
+    if ("$($Secrets.smtp.host)".Trim() -ieq "smtp.gmail.com") {
+        $gmailPassword = Get-SmtpPasswordForDeployment -Secrets $Secrets
+        if ($gmailPassword -cnotmatch '^[A-Za-z0-9]{16}$') {
+            $issues += "smtp.pass must be a 16-character Gmail app password (display spaces are ignored)"
+        }
+    }
     return $issues
 }
 
@@ -1320,9 +1338,9 @@ function Get-SecretsOrInitialize {
         try {
             $s = Read-DeploymentSecrets
         } catch {
-            Write-Warn "Could not read $SecretsPath - will recreate."
-            Write-Log "Failed to read $SecretsPath : $_" -Level "WARN"
-            $s = $null
+            Write-Err "Could not read $SecretsPath as UTF-8 JSON. Fix the file before deploying; it was not replaced."
+            Write-Log "Failed to read deployment secrets as UTF-8 JSON; existing file preserved" -Level "ERROR"
+            return $null
         }
     }
 
@@ -2504,7 +2522,11 @@ function Install-Backend {
         $envSmtpHost = if ($Secrets.smtp -and $Secrets.smtp.host) { "$($Secrets.smtp.host)" } else { "smtp.gmail.com" }
         $envSmtpPort = if ($Secrets.smtp -and $Secrets.smtp.port) { [int]$Secrets.smtp.port } else { 587 }
         $envSmtpUser = if ($Secrets.smtp) { "$($Secrets.smtp.user)".Replace('\', '\\').Replace('"', '\"') } else { "" }
-        $envSmtpPass = if ($Secrets.smtp) { "$($Secrets.smtp.pass)".Replace('\', '\\').Replace('"', '\"') } else { "" }
+        $smtpPassword = Get-SmtpPasswordForDeployment -Secrets $Secrets
+        $envSmtpPass = $smtpPassword.Replace('\', '\\').Replace('"', '\"')
+        if ($smtpPassword -ne [string]$Secrets.smtp.pass) {
+            Write-FileLog -Path $installLog -Text "Gmail app password display spaces removed before writing backend .env"
+        }
         $envEmailFrom = if ($Secrets.smtp) { "$($Secrets.smtp.from)".Replace('\', '\\').Replace('"', '\"') } else { "" }
 
         $envContent = @"
@@ -2536,20 +2558,37 @@ MEDIA_STORAGE_PATH="$envMediaStoragePath"
         [System.IO.File]::WriteAllText($backendEnvPath, $envContent + [Environment]::NewLine, $envEncoding)
         Write-FileLog -Path $installLog -Text ".env generated with SECRET_KEY ($($generatedKey.Length) chars)"
 
-        # Verify the values Python will read before registering or starting the service.
-        # Only hashes cross the process boundary; passwords are never passed as arguments or logged.
-        $verifyEnvCode = "import hashlib,sys; from dotenv import dotenv_values; v=dotenv_values(sys.argv[1],encoding='utf-8'); print(hashlib.sha256(v['DB_PASSWORD'].encode('utf-8')).hexdigest()); print(hashlib.sha256(v['SMTP_PASS'].encode('utf-8')).hexdigest())"
-        $actualSecretHashes = @(& $pythonExe -c $verifyEnvCode $backendEnvPath 2>$null)
-        if ($LASTEXITCODE -ne 0 -or $actualSecretHashes.Count -ne 2) {
-            throw "Could not verify DB_PASSWORD and SMTP_PASS in the generated backend .env."
+        # Check every credential/config value after Python parses the .env.
+        # Pass only the file path and field names to Python; never log or pass
+        # passwords and keys on a command line.
+        $expectedEnvValues = [ordered]@{
+            DB_HOST      = [string]$Secrets.db.host
+            DB_PORT      = [string]$envDbPort
+            DB_USER      = [string]$Secrets.db.user
+            DB_PASSWORD  = [string]$Secrets.db.password
+            DB_NAME      = [string]$Secrets.db.name
+            SMTP_HOST    = [string]$envSmtpHost
+            SMTP_PORT    = [string]$envSmtpPort
+            SMTP_USER    = [string]$Secrets.smtp.user
+            SMTP_PASS    = [string]$smtpPassword
+            EMAIL_FROM   = [string]$Secrets.smtp.from
+            SECRET_KEY   = [string]$generatedKey
+            FRONTEND_URL = [string](Get-FrontendPublicUrl -Config $Config)
         }
-        if ($actualSecretHashes[0] -ne (Get-TextSha256 -Text ([string]$Secrets.db.password))) {
-            throw "DB_PASSWORD changed while generating the backend .env; service startup cancelled."
+        $verifyKeys = @($expectedEnvValues.Keys)
+        $verifyKeyArg = $verifyKeys -join ','
+        $verifyEnvCode = "import hashlib,sys; from dotenv import dotenv_values; v=dotenv_values(sys.argv[1],encoding='utf-8'); keys=sys.argv[2].split(','); [print(hashlib.sha256(v[k].encode('utf-8')).hexdigest()) for k in keys]"
+        $actualEnvHashes = @(& $pythonExe -c $verifyEnvCode $backendEnvPath $verifyKeyArg 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $actualEnvHashes.Count -ne $verifyKeys.Count) {
+            throw "Could not verify all deployment values in the generated backend .env."
         }
-        if ($actualSecretHashes[1] -ne (Get-TextSha256 -Text ([string]$Secrets.smtp.pass))) {
-            throw "SMTP_PASS changed while generating the backend .env; service startup cancelled."
+        for ($i = 0; $i -lt $verifyKeys.Count; $i++) {
+            $key = $verifyKeys[$i]
+            if ($actualEnvHashes[$i] -ne (Get-TextSha256 -Text $expectedEnvValues[$key])) {
+                throw "$key changed while generating the backend .env; service startup cancelled."
+            }
         }
-        Write-FileLog -Path $installLog -Text "Backend .env DB and SMTP passwords match deployment secrets"
+        Write-FileLog -Path $installLog -Text "All backend .env credential and URL values match deployment configuration"
 
         # --- 5. Verify dependencies and app import before creating service ---
         Write-Host "    Verifying backend dependencies..." -ForegroundColor Gray
@@ -2568,6 +2607,49 @@ MEDIA_STORAGE_PATH="$envMediaStoragePath"
             $appImportCheckText = $appImportCheck -join " | "
             if ($LASTEXITCODE -ne 0 -or $appImportCheckText -notmatch "APP_IMPORT_OK") {
                 throw "FastAPI app import verification failed: $appImportCheckText"
+            }
+
+            # BaseSettings can be overridden by Windows process environment
+            # variables. Confirm the app itself sees the values just written.
+            $verifySettingsCode = "import hashlib,sys; from app.core.shared.config import settings; keys=sys.argv[1].split(','); [print(hashlib.sha256(str(getattr(settings,k)).encode('utf-8')).hexdigest()) for k in keys]"
+            $actualSettingsHashes = @(& $pythonExe -c $verifySettingsCode $verifyKeyArg 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $actualSettingsHashes.Count -ne $verifyKeys.Count) {
+                throw "Could not verify credential values loaded by backend Settings."
+            }
+            for ($i = 0; $i -lt $verifyKeys.Count; $i++) {
+                $key = $verifyKeys[$i]
+                if ($actualSettingsHashes[$i] -ne (Get-TextSha256 -Text $expectedEnvValues[$key])) {
+                    throw "Backend Settings sees a different $key value; check Windows environment overrides."
+                }
+            }
+            Write-FileLog -Path $installLog -Text "Backend Settings loaded all deployment credential and URL values correctly"
+
+            # Exercise the same SMTP login used by password email delivery.
+            # This sends no email and prints no credential values.
+            if (-not [string]::IsNullOrWhiteSpace("$($Secrets.smtp.user)") -and
+                -not [string]::IsNullOrWhiteSpace($smtpPassword)) {
+                Write-Host "    Verifying SMTP login..." -ForegroundColor Gray
+                $smtpPreflightCode = @'
+import smtplib
+from app.core.shared.config import settings
+
+try:
+    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as server:
+        server.ehlo()
+        server.starttls()
+        server.ehlo()
+        server.login(settings.SMTP_USER, settings.SMTP_PASS)
+    print("SMTP_AUTH_OK")
+except Exception as error:
+    print(f"SMTP_AUTH_FAIL:{type(error).__name__}:{getattr(error, 'smtp_code', '')}")
+    raise SystemExit(1)
+'@
+                $smtpPreflight = @(& $pythonExe -c $smtpPreflightCode 2>&1)
+                $smtpPreflightText = $smtpPreflight -join " | "
+                Write-FileLog -Path $installLog -Text "SMTP login preflight: $smtpPreflightText"
+                if ($LASTEXITCODE -ne 0 -or $smtpPreflightText -notmatch "SMTP_AUTH_OK") {
+                    throw "SMTP login preflight failed: $smtpPreflightText"
+                }
             }
         } finally {
             Pop-Location
@@ -2614,6 +2696,15 @@ try {
 "    Uvicorn: -X faulthandler -u -m uvicorn app.main:app --host 0.0.0.0 --port __BACKEND_PORT__ --no-use-colors" | Out-File -FilePath $serviceLog -Append
 "    Stdout log: $stdoutLog" | Out-File -FilePath $serviceLog -Append
 "    Stderr log: $stderrLog" | Out-File -FilePath $serviceLog -Append
+
+$settingsCheckCode = 'from dotenv import dotenv_values; from app.core.shared.config import settings; v=dotenv_values(".env",encoding="utf-8"); keys=("DB_HOST","DB_PORT","DB_USER","DB_PASSWORD","DB_NAME","SMTP_HOST","SMTP_PORT","SMTP_USER","SMTP_PASS","EMAIL_FROM","SECRET_KEY","FRONTEND_URL"); bad=[k for k in keys if str(getattr(settings,k)) != v[k]]; print("BACKEND_SETTINGS_OK" if not bad else "BACKEND_SETTINGS_MISMATCH:" + ",".join(bad)); raise SystemExit(0 if not bad else 1)'
+$settingsCheck = & $pythonExe -c $settingsCheckCode 2>&1
+"    Settings check: $($settingsCheck -join ' | ')" | Out-File -FilePath $serviceLog -Append
+if ($LASTEXITCODE -ne 0 -or ($settingsCheck -join ' | ') -notmatch "BACKEND_SETTINGS_OK") {
+    "FATAL: backend service credential settings differ from .env" | Out-File -FilePath $serviceLog -Append
+    Start-Sleep -Seconds 5
+    exit 1
+}
 
 $importCheck = & $pythonExe -X faulthandler -c "import uvicorn; print('UVICORN_OK')" 2>&1
 "    Import check: $($importCheck -join ' | ')" | Out-File -FilePath $serviceLog -Append
