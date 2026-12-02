@@ -1927,9 +1927,16 @@ function Install-Frontend {
             $localHead = (Get-GitHead -RepoDir $repoDir)
 
             if ($wasInstalled -and $localHead -eq $remoteHead -and -not $frontendConfigChanged) {
-                Write-Success "Frontend code and deployment configuration are already current: $localHead"
-                Register-SuccessfulComponentDeployment -Config $Config -Component "frontend" -Commit $localHead
-                return $true
+                $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+                if ($svc -and $svc.Status -eq 'Stopped') {
+                    Start-Service -Name $svcName -ErrorAction SilentlyContinue
+                }
+                if (Test-Endpoint -Url "http://127.0.0.1:$appPort" -Name "Frontend" -Retries 3 -RetryDelaySec 2) {
+                    Write-Success "Frontend code and deployment configuration are already current: $localHead"
+                    Register-SuccessfulComponentDeployment -Config $Config -Component "frontend" -Commit $localHead
+                    return $true
+                }
+                Write-Warn "Frontend code is current but service is unhealthy; repairing it."
             }
 
             if ($wasInstalled -and $localHead -eq $remoteHead -and $frontendConfigChanged) {
@@ -2399,14 +2406,16 @@ function Install-Backend {
                 $remoteHead = (& git rev-parse "origin/$($Config.BackendBranch)" 2>$null | Select-Object -First 1).Trim()
 
                 if ($localHead -eq $remoteHead -and (Test-ComponentInstalled -Config $Config -Component "backend") -and -not $backendConfigChanged) {
-                    Write-Success "Backend code and deployment configuration are already current: $localHead"
-                    Register-SuccessfulComponentDeployment -Config $Config -Component "backend" -Commit $localHead
-
                     $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
                     if ($svc -and $svc.Status -eq 'Stopped') {
                         Start-Service -Name $svcName -ErrorAction SilentlyContinue
                     }
-                    return $true
+                    if (Test-Endpoint -Url "http://127.0.0.1:$appPort$($Config.ApiPrefix)/health" -Name "Backend API" -Retries 3 -RetryDelaySec 2) {
+                        Write-Success "Backend code and deployment configuration are already current: $localHead"
+                        Register-SuccessfulComponentDeployment -Config $Config -Component "backend" -Commit $localHead
+                        return $true
+                    }
+                    Write-Warn "Backend code is current but service is unhealthy; repairing it."
                 }
 
                 if ($localHead -eq $remoteHead -and $backendConfigChanged) {
@@ -2957,9 +2966,16 @@ function Install-Sdk {
             $localHead = Get-GitHead -RepoDir $repoDir
             $remoteHead = (& git -C $repoDir rev-parse "origin/$($Config.SdkBranch)" 2>$null | Select-Object -First 1).Trim()
             if ($wasInstalled -and $localHead -eq $remoteHead -and -not $sdkConfigChanged) {
-                Write-Success "SDK code and deployment configuration are already current: $localHead"
-                Register-SuccessfulComponentDeployment -Config $Config -Component "sdk" -Commit $localHead
-                return $true
+                $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+                if ($svc -and $svc.Status -eq 'Stopped') {
+                    Start-Service -Name $svcName -ErrorAction SilentlyContinue
+                }
+                if (Test-Endpoint -Url "http://127.0.0.1:$appPort/v1/index.js" -Name "EssAuth SDK" -Retries 3 -RetryDelaySec 2) {
+                    Write-Success "SDK code and deployment configuration are already current: $localHead"
+                    Register-SuccessfulComponentDeployment -Config $Config -Component "sdk" -Commit $localHead
+                    return $true
+                }
+                Write-Warn "SDK code is current but service is unhealthy; repairing it."
             }
 
             $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
