@@ -2657,7 +2657,7 @@ except Exception as error:
 
         # --- 6. Create service runner ---
         $runnerScript = Join-Path $appDir "backend-run.ps1"
-        $settingsCheckScript = Join-Path $appDir "backend-settings-check.py"
+        $settingsCheckScript = Join-Path $repoDir "backend-settings-check.py"
         $settingsCheckContent = @'
 from dotenv import dotenv_values
 from app.core.shared.config import settings
@@ -2713,7 +2713,7 @@ try {
 "    Stdout log: $stdoutLog" | Out-File -FilePath $serviceLog -Append
 "    Stderr log: $stderrLog" | Out-File -FilePath $serviceLog -Append
 
-$settingsCheckScript = Join-Path $backendDir "backend-settings-check.py"
+$settingsCheckScript = Join-Path $repoDir "backend-settings-check.py"
 $settingsCheck = & $pythonExe $settingsCheckScript 2>&1
 "    Settings check: $($settingsCheck -join ' | ')" | Out-File -FilePath $serviceLog -Append
 if ($LASTEXITCODE -ne 0 -or ($settingsCheck -join ' | ') -notmatch "BACKEND_SETTINGS_OK") {
