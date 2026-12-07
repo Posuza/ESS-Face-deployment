@@ -2700,10 +2700,17 @@ except Exception as error:
     print(f"SMTP_AUTH_FAIL:{type(error).__name__}:{getattr(error, 'smtp_code', '')}")
     raise SystemExit(1)
 '@
-                $smtpPreflight = @(& $pythonExe -c $smtpPreflightCode 2>&1)
+                $smtpCheckPath = Join-Path $repoDir ("smtp-preflight-" + [guid]::NewGuid().ToString('N') + ".py")
+                try {
+                    [IO.File]::WriteAllText($smtpCheckPath, $smtpPreflightCode, (New-Object System.Text.UTF8Encoding($false)))
+                    $smtpPreflight = @(& $pythonExe $smtpCheckPath 2>&1)
+                    $smtpExitCode = $LASTEXITCODE
+                } finally {
+                    Remove-Item -LiteralPath $smtpCheckPath -Force -ErrorAction SilentlyContinue
+                }
                 $smtpPreflightText = $smtpPreflight -join " | "
                 Write-FileLog -Path $installLog -Text "SMTP login preflight: $smtpPreflightText"
-                if ($LASTEXITCODE -ne 0 -or $smtpPreflightText -notmatch "SMTP_AUTH_OK") {
+                if ($smtpExitCode -ne 0 -or $smtpPreflightText -notmatch "SMTP_AUTH_OK") {
                     throw "SMTP login preflight failed: $smtpPreflightText"
                 }
             }
