@@ -109,6 +109,49 @@ jobs:
           $sql = "CREATE DATABASE ess_face_dev CHARACTER SET utf8mb4; CREATE USER 'ci_dev'@'127.0.0.1' IDENTIFIED BY 'ci-only-dev-password'; GRANT ALL ON ess_face_dev.* TO 'ci_dev'@'127.0.0.1';"
           & $client --protocol=TCP -h 127.0.0.1 -P 13306 -u root -e $sql
           if ($LASTEXITCODE -ne 0) { throw 'MySQL test database creation failed' }
+      - name: Start disposable TLS SMTP server
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install aiosmtpd cryptography
+          if ($LASTEXITCODE -ne 0) { throw 'SMTP fixture dependencies failed' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'smtp-fixture.py'
+          @'
+          import datetime, pathlib, ssl, time
+          from cryptography import x509
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          from cryptography.x509.oid import NameOID
+          from aiosmtpd.controller import Controller
+          from aiosmtpd.smtp import AuthResult, LoginPassword
+
+          key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+          name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+          now = datetime.datetime.now(datetime.timezone.utc)
+          cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                  .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                  .not_valid_before(now-datetime.timedelta(minutes=1))
+                  .not_valid_after(now+datetime.timedelta(days=1)).sign(key, hashes.SHA256()))
+          root = pathlib.Path(__file__).parent
+          cert_path, key_path = root/"ci-smtp-cert.pem", root/"ci-smtp-key.pem"
+          cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+          key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+          context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          context.load_cert_chain(cert_path, key_path)
+          def authenticate(server, session, envelope, mechanism, auth_data):
+              ok = isinstance(auth_data, LoginPassword) and auth_data.login == b"ci@example.invalid" and auth_data.password == b"ci-only-smtp-password"
+              return AuthResult(success=ok, handled=False, auth_data=auth_data if ok else None)
+          controller = Controller(object(), hostname="127.0.0.1", port=2525, tls_context=context, require_starttls=True, authenticator=authenticate)
+          controller.start()
+          try:
+              while True:
+                  time.sleep(1)
+          finally:
+              controller.stop()
+          '@ | Set-Content $fixture -Encoding UTF8
+          $proc = Start-Process python -ArgumentList @('"' + $fixture + '"') -PassThru -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'smtp-out.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'smtp-err.log')
+          "CI_SMTP_PID=$($proc.Id)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Start-Sleep -Seconds 5
+          if (!(Test-NetConnection 127.0.0.1 -Port 2525 -InformationLevel Quiet)) { Get-Content (Join-Path $env:RUNNER_TEMP 'smtp-err.log'); throw 'SMTP fixture failed' }
       - name: Configure disposable development deployment
         run: |
           $c = Get-Content deploy.development.config.json -Raw | ConvertFrom-Json
@@ -148,5 +191,6 @@ jobs:
               & sc.exe delete $name
             }
           }
+          if ($env:CI_SMTP_PID) { Stop-Process -Id ([int]$env:CI_SMTP_PID) -Force -ErrorAction SilentlyContinue }
           if ($env:CI_MYSQL_PID) { Stop-Process -Id ([int]$env:CI_MYSQL_PID) -Force -ErrorAction SilentlyContinue }
           exit 0
