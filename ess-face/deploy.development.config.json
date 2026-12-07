@@ -1,0 +1,18 @@
+{
+  "Environment": "development",
+  "FrontendRepo": "https://github.com/Posuza/ESS-Face-Frontend.git",
+  "FrontendBranch": "development",
+  "BackendRepo": "https://github.com/Posuza/ESS-Face-Backend.git",
+  "BackendBranch": "development",
+  "SdkRepo": "https://github.com/Posuza/EssAuth.git",
+  "SdkBranch": "release-v1",
+  "FrontendPort": 13211,
+  "BackendPort": 18211,
+  "SdkPort": 17111,
+  "CaddyPort": 19091,
+  "CaddyAdminPort": 12021,
+  "ApiPrefix": "/api/v1",
+  "FrontendPublicUrl": null,
+  "MediaStoragePath": "D:\\ESS\\storage\\Ess_Face_dev-images",
+  "InstallRoot": "D:\\ESS\\Ess_Face_dev"
+}
