@@ -2470,8 +2470,10 @@ function Install-Backend {
                     $script:deploymentConfigChanged = $true
                 }
 
+                if ($script:deploymentTransaction) { $script:liveComponentsChanged += "backend" }
                 Invoke-BackendLoggedCommand -LogPath $installLog -StepName "git reset" -Command { git reset --hard "origin/$($Config.BackendBranch)" }
-                Invoke-BackendLoggedCommand -LogPath $installLog -StepName "git clean" -Command { git clean -fd }
+                # Keep the generated service startup validator and persistent configuration for recovery.
+                Invoke-BackendLoggedCommand -LogPath $installLog -StepName "git clean" -Command { git clean -fd -e backend-settings-check.py -e .env }
             } finally {
                 Pop-Location
             }
@@ -3861,7 +3863,7 @@ function Show-RollbackMenu {
     $restored = @()
     $ok = $true
 
-    foreach ($key in @("caddy","sdk","backend","frontend")) {
+    foreach ($key in @("backend","sdk","frontend","caddy")) {
         $commit = "$($target.components.$key.current)".Trim()
         if ([string]::IsNullOrWhiteSpace($commit)) { continue }
 
@@ -3875,7 +3877,7 @@ function Show-RollbackMenu {
 
     if (-not $ok) {
         Write-Warn "Rollback did not complete. Restoring the original current deployment where possible..."
-        foreach ($key in @("caddy","sdk","backend","frontend")) {
+        foreach ($key in @("backend","sdk","frontend","caddy")) {
             if ($restored -notcontains $key) { continue }
             $commit = "$($current.components.$key.current)".Trim()
             if (-not [string]::IsNullOrWhiteSpace($commit)) {
@@ -3905,7 +3907,7 @@ function Invoke-Rollback {
 
     Write-Step "RESTORING previous known-good deployment"
     $ok = $true
-    foreach ($key in @("caddy","sdk","backend","frontend")) {
+    foreach ($key in @("backend","sdk","frontend","caddy")) {
         $commit = "$($previous.components.$key.current)".Trim()
         if ([string]::IsNullOrWhiteSpace($commit)) { continue }
         if (-not (Invoke-SelectedRollback -Config $Config -Key $key -Commit $commit)) { $ok = $false }
